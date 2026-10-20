@@ -472,13 +472,12 @@ def is_var_target_key(key: str) -> bool:
 #
 # Domains are per (controller type, key). Do not assume a key's values are
 # the same on every controller that accepts it — AfterImage.trans is a
-# smaller set than Trans/Explod.trans; Explod.postype includes `none`
-# (1.1 default) while Helper/Projectile postype do not.
+# smaller set than Trans/Explod.trans. postype `none` is valid on Helper/
+# Projectile too (maintainer-confirmed, despite the doc omitting it).
 
 _TRANS_FULL = frozenset({'default', 'none', 'add', 'add1', 'addalpha', 'sub'})
 _TRANS_AFTERIMAGE = frozenset({'none', 'add', 'add1', 'sub'})
-_POSTYPE_FULL = frozenset({'p1', 'p2', 'front', 'back', 'left', 'right', 'none'})
-_POSTYPE_NO_NONE = frozenset({'p1', 'p2', 'front', 'back', 'left', 'right'})
+_POSTYPE = frozenset({'p1', 'p2', 'front', 'back', 'left', 'right', 'none'})
 _SPACE = frozenset({'stage', 'screen'})
 
 # ctrl_type -> {key: allowed values}. Dotted keys are listed as written
@@ -487,18 +486,18 @@ ENUM_VALUES_BY_TYPE: Dict[str, Dict[str, Set[str]]] = {
     'trans': {'trans': set(_TRANS_FULL)},
     'explod': {
         'trans': set(_TRANS_FULL),
-        'postype': set(_POSTYPE_FULL),
+        'postype': set(_POSTYPE),
         'space': set(_SPACE),
     },
     'modifyexplod': {
         'trans': set(_TRANS_FULL),
-        'postype': set(_POSTYPE_FULL),
+        'postype': set(_POSTYPE),
         'space': set(_SPACE),
     },
     'afterimage': {'trans': set(_TRANS_AFTERIMAGE)},
-    'helper': {'postype': set(_POSTYPE_NO_NONE)},
+    'helper': {'postype': set(_POSTYPE)},
     'projectile': {
-        'postype': set(_POSTYPE_NO_NONE),
+        'postype': set(_POSTYPE),
         'afterimage.trans': set(_TRANS_AFTERIMAGE),
     },
 }

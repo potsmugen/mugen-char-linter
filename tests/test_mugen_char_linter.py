@@ -70,6 +70,13 @@ class CnsProcessingTests(unittest.TestCase):
         self.assertEqual(stats['pruned'], 1)
         self.assertEqual(len(log), 3)
 
+    def test_postype_none_is_valid_on_explod_helper_projectile(self):
+        # Maintainer-confirmed in engine; doc omits none on Helper/Projectile.
+        for ctrl in ('Explod', 'ModifyExplod', 'Helper', 'Projectile'):
+            src = f'[Statedef 200]\n[State 200, 1]\ntype = {ctrl}\npostype = none\ntrigger1 = 1\n'
+            _, _, stats = linter.process_file(src, True, True, True, True, 'comment', True)
+            self.assertEqual(stats['invalid_values_removed'], 0, ctrl)
+
     def test_negative_state_persistent_is_removed(self):
         content = (
             '[Statedef -2]\n'
