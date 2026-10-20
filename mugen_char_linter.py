@@ -78,7 +78,7 @@ VAR_SHORTHAND_TYPES = frozenset({'varset', 'varadd', 'parentvarset', 'parentvara
 SCTRL_PARAMS: Dict[str, Set[str]] = {
     'afterimage': {
         'time', 'length', 'palcolor', 'palinvertall', 'palbright', 'palcontrast',
-        'palpostbright', 'paladd', 'palmul', 'timegap', 'framegap', 'trans',
+        'palpostbright', 'paladd', 'palmul', 'timegap', 'framegap', 'trans', 'alpha',
     },
     'afterimagetime': {
         'time', 'value',
@@ -140,7 +140,7 @@ SCTRL_PARAMS: Dict[str, Set[str]] = {
         'value', 'time', 'under',
     },
     'envshake': {
-        'time', 'ampl', 'freq', 'phase',
+        'time', 'ampl', 'freq', 'phase', 'dir',  # dir is read but unused
     },
     'explod': {
         'anim', 'id', 'space', 'pos', 'facing', 'vfacing', 'bindid', 'bindtime',
@@ -193,6 +193,7 @@ SCTRL_PARAMS: Dict[str, Set[str]] = {
         'airguard.cornerpush.veloff', 'airguard.ctrltime', 'air.juggle',
         'mindist', 'maxdist', 'snap',
         'p1sprpriority', 'p2sprpriority',
+        'sprpriority',  # fallback for p1sprpriority
         'p1facing', 'p1getp2facing', 'p2facing',
         'p1stateno', 'p2stateno', 'p2getp1state', 'forcestand',
         'fall', 'fall.xvelocity', 'fall.yvelocity', 'fall.recover',
@@ -207,12 +208,14 @@ SCTRL_PARAMS: Dict[str, Set[str]] = {
         'palfx.time', 'palfx.mul', 'palfx.add',
         'palfx.sinadd', 'palfx.invertall', 'palfx.color',
         'envshake.time', 'envshake.freq', 'envshake.ampl', 'envshake.phase',
+        'envshake.dir', 'fall.envshake.dir',  # read but unused
         'fall.envshake.time', 'fall.envshake.freq',
         'fall.envshake.ampl', 'fall.envshake.phase',
     },
     'hitfalldamage': set(),
     'hitfallset': {
         'value', 'xvel', 'yvel',
+        'velocity',  # the only pair the MUGEN source reads; see AGENTS.md Regressions
     },
     'hitfallvel': set(),
     'hitoverride': {
@@ -260,13 +263,13 @@ SCTRL_PARAMS: Dict[str, Set[str]] = {
         'freqmul', 'loop',
     },
     'posadd': {
-        'x', 'y',
+        'x', 'y', 'z',
     },
     'posfreeze': {
         'value',
     },
     'posset': {
-        'x', 'y',
+        'x', 'y', 'z',
     },
     'poweradd': {
         'value',
@@ -276,7 +279,7 @@ SCTRL_PARAMS: Dict[str, Set[str]] = {
     },
     'projectile': {
         'projid', 'projanim', 'projhitanim', 'projremanim', 'projcancelanim',
-        'projscale', 'projremove', 'projremovetime', 'vel', 'velocity', 'remvelocity',
+        'projscale', 'projremove', 'projremovetime', 'velocity', 'remvelocity',
         'accel', 'velmul', 'projhits', 'projmisstime', 'projpriority',
         'projsprpriority', 'projedgebound', 'projstagebound', 'projheightbound',
         'offset', 'postype', 'projshadow', 'supermovetime', 'pausemovetime',
@@ -338,10 +341,10 @@ SCTRL_PARAMS: Dict[str, Set[str]] = {
         'id', 'value',
     },
     'targetveladd': {
-        'id', 'x', 'y',
+        'id', 'x', 'y', 'z',
     },
     'targetvelset': {
-        'id', 'x', 'y',
+        'id', 'x', 'y', 'z',
     },
     'trans': {
         'trans', 'alpha',
@@ -360,13 +363,13 @@ SCTRL_PARAMS: Dict[str, Set[str]] = {
         'v', 'fv', 'value',
     },
     'veladd': {
-        'x', 'y',
+        'x', 'y', 'z',
     },
     'velmul': {
-        'x', 'y',
+        'x', 'y', 'z',
     },
     'velset': {
-        'x', 'y',
+        'x', 'y', 'z',
     },
     'victoryquote': {
         'value',
@@ -374,9 +377,10 @@ SCTRL_PARAMS: Dict[str, Set[str]] = {
     'width': {
         'value', 'edge', 'player',
     },
-    # 1.1 beta / undocumented. Accepted with any parameters — see
-    # SKIP_PRUNE_TYPES. Entry exists so the type is recognized as MUGEN.
-    'zoom': set(),
+    # 1.1 beta / undocumented. Key list taken from the MUGEN source.
+    'zoom': {
+        'pos', 'scale', 'lag',
+    },
 }
 
 # Child type -> parent types whose full param set is accepted as-is.
@@ -426,9 +430,8 @@ def _resolve_sctrl_params(
 SCTRL_PARAMS = _resolve_sctrl_params(SCTRL_PARAMS, SCTRL_INHERITS, SCTRL_PREFIX_INHERITS)
 
 # Types whose parameters are never pruned. null keeps whatever was on the
-# controller so it can be re-enabled later. zoom is 1.1 beta with no stable
-# official param list — accept anything until that's worth documenting.
-SKIP_PRUNE_TYPES = frozenset({'null', 'zoom'})
+# controller so it can be re-enabled later.
+SKIP_PRUNE_TYPES = frozenset({'null'})
 
 # Params allowed on every controller regardless of type.
 ALWAYS_ALLOWED = {
@@ -471,14 +474,15 @@ def is_var_target_key(key: str) -> bool:
 # case-insensitively, exact spelling only.
 #
 # Domains are per (controller type, key). Do not assume a key's values are
-# the same on every controller that accepts it — AfterImage.trans is a
-# smaller set than Trans/Explod.trans. postype `none` is valid on Helper/
-# Projectile too (maintainer-confirmed, despite the doc omitting it).
+# the same on every controller that accepts it. postype `none` is valid on Helper/
+# Projectile too (confirmed, despite the doc omitting it).
 
 _TRANS_FULL = frozenset({'default', 'none', 'add', 'add1', 'addalpha', 'sub'})
-_TRANS_AFTERIMAGE = frozenset({'none', 'add', 'add1', 'sub'})
+_TRANS_AFTERIMAGE = _TRANS_FULL  # same parser as Trans/Explod
 _POSTYPE = frozenset({'p1', 'p2', 'front', 'back', 'left', 'right', 'none'})
-_SPACE = frozenset({'stage', 'screen'})
+_SPACE = frozenset({'stage', 'screen', 'auto'})
+# MUGEN only looks at the first letter of postype (p, f, b, l, r, n)
+_POSTYPE_FIRST_LETTERS = 'pfblrn'
 
 # ctrl_type -> {key: allowed values}. Dotted keys are listed as written
 # (afterimage.trans), not via the prefix-inherit machinery.
@@ -920,10 +924,9 @@ def process_file(content: str, do_prune: bool, do_dedupe: bool, do_headers: bool
                 valid_params = SCTRL_PARAMS.get('statedef')
             elif ctrl_type in SKIP_PRUNE_TYPES:
                 # type=null: disable a controller while keeping its original
-                # params (MUGEN ignores them). type=zoom: 1.1 beta, param
-                # list never properly documented — accept anything for now.
-                # valid_params=None skips pruning. Don't use the {} entries
-                # in SCTRL_PARAMS for validation.
+                # params (MUGEN ignores them). valid_params=None skips
+                # pruning. Don't use the {} entries in SCTRL_PARAMS for
+                # validation.
                 valid_params = None
             elif ctrl_type and ctrl_type in SCTRL_PARAMS:
                 valid_params = SCTRL_PARAMS[ctrl_type]
@@ -949,10 +952,17 @@ def process_file(content: str, do_prune: bool, do_dedupe: bool, do_headers: bool
                 if allowed is None:
                     continue
                 _, value = split_key_value(strip_comment(raw))
-                if value is not None and value.strip().lower() not in allowed:
+                if value is None:
+                    continue
+                v = value.strip().lower()
+                if key.lower() == 'postype':
+                    ok = bool(v) and v[0] in _POSTYPE_FIRST_LETTERS
+                else:
+                    ok = v in allowed
+                if not ok:
                     invalid_value_indices.add(idx)
 
-        # --- 2b. 'persistent' in a negative state is a no-op (maintainer-confirmed).
+        # --- 2b. 'persistent' in a negative state is a no-op (confirmed).
         negative_persistent_indices: Set[int] = set()
         if do_negative_persistent and not is_statedef_block:
             state_no = (enclosing_statedef_no if enclosing_statedef_no is not None

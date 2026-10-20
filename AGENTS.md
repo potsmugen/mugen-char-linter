@@ -10,6 +10,7 @@ Read the `.py` files. This doc is invariants and landmines, not a changelog. Aft
 ## Rules
 
 1. **Don't guess the engine.** Confirm sctrl params from https://github.com/potsmugen/ikemen-merged-docs/blob/main/static/sctrl_mugen11.md. Maintainer-provided before/after examples, and real MUGEN files (character comments, KFM, etc.) also count. Runtime facts already in this guide stay. If a new question isn't covered by those, ask the maintainer. **Never consult Ikemen documentation/wiki as a source for MUGEN facts** - Ikemen is a different, diverging, still-changing engine (see Parked); anything sourced from its docs, even to cross-reference or corroborate, is guessing the wrong engine. That includes ikemen-engine/Ikemen-GO's own wiki pages (Character features, State controllers (new), etc.) - separate from the sctrl_mugen11.md doc above, which is MUGEN 1.1-only despite living in a repo with "ikemen" in the name.
+   MUGEN source (third party): https://github.com/zxmarcos/mugen-unleashed, a recompilation of MUGEN 1.1 Beta 1 P1 rebuilt from the original binary, not Elecbyte's own code. Parsing is in `src/sctrl.c` and `src/cnsparse.c`. It counts as MUGEN evidence for Rule 1; if it conflicts with the docs, tell the maintainer instead of silently changing the tables.
 2. **Real files beat synthetics.** Prefer KFM / real characters the maintainer actually tests with.
 3. **Non-destructive default:** comment-out, not delete. In-place changing runs back up: `.bak` is the original (never overwritten); later changing runs write `.bak2`, `.bak3`, …. No backup and no rewrite when the file is already clean. Analyze / `--dry-run` writes nothing except an optional `.diff`.
 4. **Ask the maintainer before building** when scope is ambiguous.
@@ -26,15 +27,15 @@ Edit the own sets + inherit tables, not the resolved copies. `'statedef'` is Sta
 
 `var()`/`fvar()`/`sysvar()`/`sysfvar()` shorthand is only valid on VarSet/VarAdd/ParentVarSet/ParentVarAdd, checked per-controller via `is_var_shorthand_allowed()` - not `ALWAYS_ALLOWED`, which is only for keys valid on every controller. Doc says sysvar/sysfvar actually crash the Parent* versions; deliberately not pruning that separately - too niche to maintain, and the engine punishes it directly.
 
-`SKIP_PRUNE_TYPES` = `{null, zoom}`. `null` is disable-in-place (keep every key). `zoom` is 1.1 beta with no stable official list — accept anything. Empty own-sets are `set()`, not `{}`. Those empty sets are not used for validation.
+`SKIP_PRUNE_TYPES` = `{null}`. `null` is disable-in-place (keep every key). `zoom` is 1.1 beta; its keys (`pos`/`scale`/`lag`) come from the MUGEN source. Empty own-sets are `set()`, not `{}`. Those empty sets are not used for validation.
 
-**Value validation (CNS).** `ENUM_VALUES_BY_TYPE[ctrl_type][key]` — domains are per controller type, not global per key name. Currently: Trans/Explod/ModifyExplod `trans` = `{default,none,add,add1,addalpha,sub}`; AfterImage `trans` and Projectile `afterimage.trans` = `{none,add,add1,sub}` (no `default`/`addalpha`); Explod/ModifyExplod/Helper/Projectile `postype` = `{p1,p2,front,back,left,right,none}` (doc omits `none` on Helper/Projectile; maintainer-confirmed it works); Explod/ModifyExplod `space` = `{stage,screen}`. Engine silently no-ops a bad value (same dead-line outcome as an unknown key). Deliberately narrow: only literal closed-enum keys, never numeric/expression-valued params. Case-insensitive, exact spelling only. Known edge case, left as-is: a non-UTF-8 byte after the value (e.g. cp1252 NBSP `0xA0` → `\udca0` via `surrogateescape`) isn't stripped, so `none<0xA0>` flags as invalid. Unconfirmed whether the engine accepts it; don't fix unless a real file hits it. Only checked on a key that already survived pruning. Toggle `do_check_values`, tag `[CNS Invalid Value]`, stat `invalid_values_removed`. Expanding requires Rule 1 sourcing — don't guess a key's enum domain, don't assume it's identical across types.
+**Value validation (CNS).** `ENUM_VALUES_BY_TYPE[ctrl_type][key]` — domains are per controller type, not global per key name. Currently: Trans/Explod/ModifyExplod `trans` = `{default,none,add,add1,addalpha,sub}`; AfterImage `trans` and Projectile `afterimage.trans` = same full set as Trans (same parser in the MUGEN source); Explod/ModifyExplod/Helper/Projectile `postype` = `{p1,p2,front,back,left,right,none}` (doc omits `none` on Helper/Projectile; confirmed it works); Explod/ModifyExplod `space` = `{stage,screen,auto}` (`auto` confirmed in the MUGEN source). What a bad value does varies (MUGEN 1.1b1 source): Explod/AfterImage `trans` (an invalid one also skips that line's `alpha`) and Explod `space` are silently ignored, same dead-line outcome as an unknown key. A bad `postype` (Explod/ModifyExplod/Helper/Projectile) and a bad `trans` on the Trans controller are parse errors that stop the character from loading. Deliberately narrow: only literal closed-enum keys, never numeric/expression-valued params. Case-insensitive, exact spelling only. Known edge case, left as-is: a non-UTF-8 byte after the value (e.g. cp1252 NBSP `0xA0` → `\udca0` via `surrogateescape`) isn't stripped, so `none<0xA0>` flags as invalid. Unconfirmed whether the engine accepts it; don't fix unless a real file hits it. Only checked on a key that already survived pruning. Toggle `do_check_values`, tag `[CNS Invalid Value]`, stat `invalid_values_removed`. Expanding requires Rule 1 sourcing — don't guess a key's enum domain, don't assume it's identical across types.
 
 **CNS** (`process_file`): prune unknown keys, dedupe within a block (keep **first** — engine skips later dups), normalize `[State]` headers to the enclosing `[Statedef N]`. Any bracket header ends a state block (a `[Command]` after `[State -1]` is not part of it). Header rewrite must preserve original comment whitespace. Header normalize is **counted only, never logged per line**.
 
-On VarSet/VarAdd/ParentVarSet/ParentVarAdd, `v`/`fv`/`var()`/`fvar()`/`sysvar()`/`sysfvar()` are one shared "target" slot, not independent keys — maintainer-confirmed: only the first one across any of those spellings has effect at runtime, later ones (even under a different spelling) are dead. Deduped as a group (`is_var_target_key` / `VAR_TARGET_GROUP`), same `[CNS Duplicate Parameter]` tag as an ordinary same-key dup - no separate tag. `value` is the payload on these four, not a target — untouched by this, still plain per-key dedupe. Goes through the existing `do_dedupe` + removal_mode toggle, no separate flag.
+On VarSet/VarAdd/ParentVarSet/ParentVarAdd, `v`/`fv`/`var()`/`fvar()`/`sysvar()`/`sysfvar()` are one shared "target" slot, not independent keys — confirmed: only the first one across any of those spellings has effect at runtime, later ones (even under a different spelling) are dead. Deduped as a group (`is_var_target_key` / `VAR_TARGET_GROUP`), same `[CNS Duplicate Parameter]` tag as an ordinary same-key dup - no separate tag. `value` is the payload on these four, not a target — untouched by this, still plain per-key dedupe. Goes through the existing `do_dedupe` + removal_mode toggle, no separate flag.
 
-**Negative-state `persistent` (CNS):** maintainer-confirmed no-op in states -1/-2/-3, flagged on any state controller there (value irrelevant). State number = enclosing `[Statedef N]`, tracked independently of `do_headers`; falls back to the `[State N]` number only for Statedef-less (WinMUGEN) files. Toggle `do_negative_persistent`, tag `[CNS Negative-State Persistent]`, stat `negative_persistent_removed`. Excluded from dedupe (it's already gone).
+**Negative-state `persistent` (CNS):** confirmed no-op in states -1/-2/-3, flagged on any state controller there (value irrelevant). State number = enclosing `[Statedef N]`, tracked independently of `do_headers`; falls back to the `[State N]` number only for Statedef-less (WinMUGEN) files. Toggle `do_negative_persistent`, tag `[CNS Negative-State Persistent]`, stat `negative_persistent_removed`. Excluded from dedupe (it's already gone).
 
 **Garbage (CNS):** a line is garbage iff it has **no top-level `=`**. Any `[...]` header is structure (`is_any_header_shape`), never garbage — do not whitelist section names. Do not reintroduce `is_plausible_key` / key-shape checks.
 
@@ -73,13 +74,13 @@ Engines are a no-op on content they don't own (empirically). Re-check that if pa
 Sctrl source (canonical): https://www.elecbyte.com/mugendocs-11b1/sctrls.html  
 Sctrl mirror used for cross-checking: https://github.com/potsmugen/ikemen-merged-docs/blob/main/static/sctrl_mugen11.md  
 Trigger source (canonical): https://www.elecbyte.com/mugendocs-11b1/trigger.html  
-Already-accepted dual names (2002 / maintainer-confirmed) stay in the tables even if 1.1 dropped them. Don't strip those to "match 1.1 only."
+Already-accepted dual names (2002 / confirmed) stay in the tables even if 1.1 dropped them. Don't strip those to "match 1.1 only."
 
-Dual names in the tables: PlaySnd `volume`+`volumescale`; Explod/ModifyExplod `vel`+`velocity` (docs list `vel`; maintainer confirmed `velocity` works); Projectile `velocity`+`vel`; Explod `supermove`+`supermovetime`; AfterImageTime / ExplodBindTime `time`+`value`; HitDef `attack.width` (2002, unused); Explod `alpha` (2002, `trans=addalpha`).
+Dual names in the tables: PlaySnd `volume`+`volumescale`; Explod/ModifyExplod `vel`+`velocity` (docs list `vel`; confirmed `velocity` works); Projectile `velocity` only (`vel` is not read by MUGEN); Explod `supermove`+`supermovetime`; AfterImageTime / ExplodBindTime `time`+`value`; HitDef `attack.width` (2002, unused); Explod `alpha` (2002, `trans=addalpha`).
 
 Also official-era: TagIn (`stateno`/`partnerstateno`/`ctrl`), RemapPal, VictoryQuote.
 
-**HitBy / NotHitBy have no `attr` key.** Docs: `value` or `value2` (attr *string*), plus `time`. Examples are `value = S, NA`. `attr` is HitDef-only. Maintainer-confirmed: `attr` on HitBy does nothing. Prune it.
+**HitBy / NotHitBy have no `attr` key.** Docs: `value` or `value2` (attr *string*), plus `time`. Examples are `value = S, NA`. `attr` is HitDef-only. Confirmed: `attr` on HitBy does nothing. Prune it.
 
 A controller `type` not in `SCTRL_PARAMS` is unrecognized: skip prune (same as `SKIP_PRUNE_TYPES`). A known type only keeps keys in its resolved set (plus `ALWAYS_ALLOWED`).
 
@@ -87,17 +88,26 @@ A controller `type` not in `SCTRL_PARAMS` is unrecognized: skip prune (same as `
 
 - Projectile = HitDef ∪ own ∪ dotted `afterimage.*` (no `afterimage_time`)
 - ReversalDef = HitDef ∪ `reversal.attr`. 1.1 text only names pausetime/sparkno/hitsound/p1stateno/p2stateno plus `reversal.attr`; the rest of HitDef is accepted anyway. How many of those extra keys actually work is unverified.
-- ModifyExplod = Explod including `vel`/`velocity`
+- ModifyExplod = Explod including `vel`/`velocity`; `postype` confirmed to work there
 - PlaySnd keeps `volume` and `volumescale`
-- `null` / `zoom`: no param prune
+- `null`: no param prune. `zoom` prunes to `pos`/`scale`/`lag`
 - TagIn keys above
 - CMD: only the official keys listed above; anything else on those sections prunes
 - HitBy/NotHitBy: only `value`/`value2`/`time`
 - Don't paste HitDef's list into Projectile again
 - Empty sctrl own-sets are `set()`, not `{}` (a dict). `_resolve_sctrl_params` would survive either, but keep the type honest.
 - HitDef `palfx.*` = full PalFX param set (`time`/`mul`/`add`/`sinadd`/`invertall`/`color`), not just time/mul/add — doc says "rest of the parameters are the same as PalFX". Kept as literal keys, not `SCTRL_PREFIX_INHERITS` (that mechanism assumes one resolve pass; Projectile/ReversalDef already consume HitDef's plain set in that same pass, so HitDef can't also be a prefix-inherit child without a second pass)
-- Explod does NOT get `under` - unconfirmed in doc, that key belongs to GameMakeAnim/EnvColor
+- Explod does NOT get `under` - confirmed it doesn't work; that key belongs to GameMakeAnim/EnvColor
+- Confirmed against the MUGEN source: `z` on PosSet/PosAdd/VelSet/VelAdd/VelMul/TargetVelSet/TargetVelAdd (Offset has no `z`); `dir` on EnvShake and `envshake.dir`/`fall.envshake.dir` on HitDef (read, unused); `alpha` on AfterImage (`afterimage.alpha` on Projectile via prefix inherit)
+- HitDef family also accepts `sprpriority` (engine fallback for `p1sprpriority`; no rename, the tool never rewrites keys)
+- `postype` value check is first letter only (`p f b l r n`), per the MUGEN source — exact spellings like `front` are not required
+- HitFallSet: the 1.1b1 source only reads `value` and `velocity = x, y`, and uses x for both fall velocities (the y value is ignored). `xvel`/`yvel` (docs) are never read there. Both spellings stay accepted since older builds may have taken them
 - Tables stay MUGEN-only
+
+## To verify (needs maintainer engine test)
+
+- AfterImage `trans` / Projectile `afterimage.trans`: doc lists only `none,add,add1,sub`. Test `addalpha` and `default` (same doc-narrower-than-engine pattern as Helper/Projectile `postype = none`). AfterImage has no `alpha` key, so `addalpha` may parse but act as `add`.
+- ReversalDef: which inherited HitDef keys beyond the 1.1-named ones actually work (see Regressions).
 
 ## Parked / don't do unless asked
 
