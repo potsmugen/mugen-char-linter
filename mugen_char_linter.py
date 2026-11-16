@@ -14,6 +14,8 @@ CNS-family (.cns, .cmd - anything with [State]/[Statedef] blocks):
   4. Garbage     - handles lines that are neither blank, a comment, a header,
                    nor a well-formed parameter (leftover disabled code, stray
                    text, etc. - regardless of what style someone used).
+  5. Normalize   - (opt-in) rewrites loose first-letter values to the
+                   canonical spelling (postype = frnt -> front).
   .cmd files get the same treatment for any [State]/[Statedef] blocks they
   contain, PLUS a dedicated CMD fixer for their own sections:
     - Prune  - removes parameters not valid for [Command]/[Remap]/[Defaults].
@@ -518,6 +520,107 @@ def enum_allowed_values(key: str, ctrl_type: Optional[str]) -> Optional[Set[str]
     return by_key.get(key.lower())
 
 # ----------------------------------------------------------------------
+# First-letter keys (opt-in "normalize values" fix)
+# ----------------------------------------------------------------------
+# MUGEN 1.1b1 reads only the FIRST LETTER of these values, so loose
+# spellings (frnt, stnd) work but look wrong. letter -> (value to write,
+# full word). Values already equal to the letter or the full word, in any
+# case, are valid spellings and are never touched.
+_FL_STATE_TYPE = {'a': ('A', 'air'), 'c': ('C', 'crouch'), 'l': ('L', 'liedown'),
+                  's': ('S', 'stand'), 'u': ('U', 'unchanged')}
+_FL_STATE_MOVETYPE = {'a': ('A', 'attack'), 'h': ('H', 'hit'), 'i': ('I', 'idle'),
+                      'u': ('U', 'unchanged')}
+_FL_STATE_PHYSICS = {'a': ('A', 'air'), 'c': ('C', 'crouch'), 'n': ('N', 'none'),
+                     's': ('S', 'stand'), 'u': ('U', 'unchanged')}
+
+
+def _fl_words(*words: str) -> Dict[str, Tuple[str, str]]:
+    return {w[0]: (w, w) for w in words}
+
+
+_FL_ANIMTYPE = _fl_words('light', 'medium', 'hard', 'back', 'up')
+_FL_ANIMTYPE['d'] = ('diagup', 'diagup')
+_FL_GROUND_TYPE = _fl_words('none', 'high', 'low', 'trip')
+# 'p' is special-cased (p2 if the second character is '2', else p1)
+_FL_POSTYPE = _fl_words('front', 'back', 'left', 'right', 'none')
+_FL_POSTYPE['p'] = ('p1', 'p1')
+_FL_HITDEF = {
+    'animtype': _FL_ANIMTYPE, 'air.animtype': _FL_ANIMTYPE,
+    'fall.animtype': _FL_ANIMTYPE,
+    'ground.type': _FL_GROUND_TYPE, 'air.type': _FL_GROUND_TYPE,
+}
+
+# block kind -> key -> letter map. Kind is the controller type, or 'statedef'
+# for a Statedef block. StateTypeSet has no 'u'.
+FIRST_LETTER_BY_TYPE: Dict[str, Dict[str, Dict[str, Tuple[str, str]]]] = {
+    'statedef': {'type': _FL_STATE_TYPE, 'movetype': _FL_STATE_MOVETYPE,
+                 'physics': _FL_STATE_PHYSICS},
+    'statetypeset': {
+        'statetype': {k: v for k, v in _FL_STATE_TYPE.items() if k != 'u'},
+        'movetype': {k: v for k, v in _FL_STATE_MOVETYPE.items() if k != 'u'},
+        'physics': {k: v for k, v in _FL_STATE_PHYSICS.items() if k != 'u'},
+    },
+    'hitdef': _FL_HITDEF,
+    'reversaldef': _FL_HITDEF,
+    'projectile': {**_FL_HITDEF, 'postype': _FL_POSTYPE},
+    'explod': {'postype': _FL_POSTYPE},
+    'modifyexplod': {'postype': _FL_POSTYPE},
+    'helper': {'postype': _FL_POSTYPE},
+}
+
+
+def normalized_first_letter_value(key: str, value: str, kind: str) -> Optional[str]:
+    """Replacement for a loose first-letter value, or None to leave the line
+    alone: not a first-letter key, already a valid spelling, unknown first
+    letter (the engine's problem, not ours), or not a single plain word."""
+    letters = FIRST_LETTER_BY_TYPE.get(kind, {}).get(key.lower())
+    if not letters or not re.fullmatch(r'[A-Za-z][A-Za-z0-9]*', value):
+        return None
+    v = value.lower()
+    entry = letters.get(v[0])
+    if entry is None:
+        return None
+    canon, word = entry
+    if key.lower() == 'postype' and v[0] == 'p':
+        canon = 'p2' if v[1:2] == '2' else 'p1'
+        accepted = {'p', 'p1', 'p2'}
+    else:
+        accepted = {v[0], word}
+    if v in accepted or v == canon.lower():
+        return None
+    return canon
+
+
+def replace_value(raw: str, new_value: str) -> Optional[str]:
+    """Swap the value of a 'key = value ; comment' line, keeping the key,
+    spacing and inline comment exactly as written."""
+    in_quote = False
+    paren = 0
+    eq = None
+    end = len(raw)
+    for i, ch in enumerate(raw):
+        if ch == '"' and (i == 0 or raw[i-1] != '\\'):
+            in_quote = not in_quote
+        elif not in_quote:
+            if ch == ';':
+                end = i
+                break
+            if ch == '(':
+                paren += 1
+            elif ch == ')':
+                paren -= 1
+            elif ch == '=' and paren == 0 and eq is None:
+                eq = i
+    if eq is None:
+        return None
+    region = raw[eq+1:end]
+    if not region.strip():
+        return None
+    lead = region[:len(region) - len(region.lstrip())]
+    trail = region[len(region.rstrip()):]
+    return raw[:eq+1] + lead + new_value + trail + raw[end:]
+
+# ----------------------------------------------------------------------
 # Shared parsing helpers
 # ----------------------------------------------------------------------
 
@@ -844,7 +947,7 @@ def discover_air_file_from_def(def_path: str) -> Optional[str]:
 
 LINTER_TAG_NAMES = (
     'CNS Unknown Parameter', 'CNS Invalid Value', 'CNS Duplicate Parameter',
-    'CNS Negative-State Persistent',
+    'CNS Negative-State Persistent', 'CNS Normalized Value',
     'CNS Garbage Line', 'CMD Unknown Parameter', 'CMD Duplicate Parameter',
     'AIR Duplicate Action', 'AIR Garbage Line',
 )
@@ -872,7 +975,8 @@ def comment_out(raw: str, tag: Optional[str] = None) -> str:
 
 def process_file(content: str, do_prune: bool, do_dedupe: bool, do_headers: bool,
                   do_garbage_lines: bool, removal_mode: str = 'comment',
-                  do_check_values: bool = False, do_negative_persistent: bool = False
+                  do_check_values: bool = False, do_negative_persistent: bool = False,
+                  do_normalize_values: bool = False
                   ) -> Tuple[str, List[str], Dict[str, int]]:
     """
     removal_mode: 'delete' (drop flagged lines entirely), 'comment' (turn
@@ -889,6 +993,9 @@ def process_file(content: str, do_prune: bool, do_dedupe: bool, do_headers: bool
     for the type).
     do_negative_persistent: flag/remove 'persistent' on controllers in
     negative states (-1/-2/-3), where it has no effect.
+    do_normalize_values: rewrite loose first-letter values to the canonical
+    spelling (postype = frnt -> front). The original line is handled per
+    removal_mode and the rewritten line is written right after it.
     """
     validate_removal_mode(removal_mode)
     lines = split_lines(content)
@@ -901,6 +1008,7 @@ def process_file(content: str, do_prune: bool, do_dedupe: bool, do_headers: bool
         'garbage_lines_handled': 0,
         'invalid_values_removed': 0,
         'negative_persistent_removed': 0,
+        'values_normalized': 0,
     }
     verb = "commented out" if removal_mode in ('comment', 'tag') else "deleted"
 
@@ -1006,6 +1114,33 @@ def process_file(content: str, do_prune: bool, do_dedupe: bool, do_headers: bool
                 if first_index_for_key[dk] != idx:
                     duplicate_indices.add(idx)
 
+        # --- 3b. Opt-in: rewrite loose first-letter values (frnt -> front).
+        #        Statedef only for state >= 0 (type is ignored in negative
+        #        states). Lines being removed above are never rewritten. ---
+        normalized_lines: Dict[int, Tuple[str, str, str]] = {}
+        if do_normalize_values:
+            if is_statedef_block:
+                kind = ('statedef' if enclosing_statedef_no is not None
+                        and enclosing_statedef_no >= 0 else None)
+            else:
+                kind = ctrl_type
+            if kind:
+                for idx, (key, raw, lineno) in enumerate(block_lines):
+                    if (key is None or idx in invalid_indices
+                            or idx in invalid_value_indices
+                            or idx in negative_persistent_indices
+                            or idx in duplicate_indices):
+                        continue
+                    _, value = split_key_value(strip_comment(raw))
+                    if value is None:
+                        continue
+                    new_value = normalized_first_letter_value(key, value, kind)
+                    if new_value is None:
+                        continue
+                    new_raw = replace_value(raw, new_value)
+                    if new_raw is not None:
+                        normalized_lines[idx] = (new_raw, value, new_value)
+
         # --- 4. Emit ---
         new_lines.append(header_line)
         sctrl_display = 'Statedef' if is_statedef_block else (ctrl_type or 'unknown type')
@@ -1049,6 +1184,19 @@ def process_file(content: str, do_prune: bool, do_dedupe: bool, do_headers: bool
                 if removal_mode in ('comment', 'tag'):
                     tag = 'CNS Duplicate Parameter' if removal_mode == 'tag' else None
                     new_lines.append(comment_out(raw, tag))
+                continue
+            if idx in normalized_lines:
+                new_raw, old_value, new_value = normalized_lines[idx]
+                stats['values_normalized'] += 1
+                removed_log.append(
+                    f"Line {lineno}: [CNS Normalized Value] normalized '{key}' value "
+                    f"'{old_value}' -> '{new_value}' (type={sctrl_display}), "
+                    f"original {verb}, in {block_header}: {raw.strip()}"
+                )
+                if removal_mode in ('comment', 'tag'):
+                    tag = 'CNS Normalized Value' if removal_mode == 'tag' else None
+                    new_lines.append(comment_out(raw, tag))
+                new_lines.append(new_raw)
                 continue
             new_lines.append(raw)
 
@@ -1824,7 +1972,8 @@ def run_cns_file(input_file: str, output_file: str, do_prune: bool, do_dedupe: b
                   do_dedupe_cmd: bool, removal_mode: str, make_backup: bool,
                   do_diff: bool = False, dry_run: bool = False,
                   do_check_values: bool = False, do_remove_tagged_lines: bool = False,
-                  do_negative_persistent: bool = False
+                  do_negative_persistent: bool = False,
+                  do_normalize_values: bool = False
                   ) -> Tuple[List[str], Dict[str, int], Optional[str], Optional[str], bool]:
     """
     Runs the CNS/state fixer and the CMD/commands fixer in sequence - they
@@ -1842,7 +1991,7 @@ def run_cns_file(input_file: str, output_file: str, do_prune: bool, do_dedupe: b
         removed_tagged_lines = 0
     step1, log1, stats1 = process_file(
         content, do_prune, do_dedupe, do_headers, do_garbage_lines, removal_mode,
-        do_check_values, do_negative_persistent
+        do_check_values, do_negative_persistent, do_normalize_values
     )
     new_content, log2, stats2 = process_cmd_file(
         step1, do_prune_cmd, do_dedupe_cmd, removal_mode
@@ -1938,6 +2087,7 @@ def render_batch_summary(*, totals: Dict[str, int], has_cns: bool, has_air: bool
         out.append(f"  {'CNS no-op persistent removed:':<{W}}"
                    f"{totals.get('negative_persistent_removed', 0)}")
         out.append(f"  {'State headers normalised:':<{W}}{totals['headers_normalized']}")
+        out.append(f"  {'CNS values normalised:':<{W}}{totals.get('values_normalized', 0)}")
         out.append(f"  {'CMD unknown parameters removed:':<{W}}{totals['cmd_pruned']}")
         out.append(f"  {'CMD duplicate parameters removed:':<{W}}"
                    f"{totals['cmd_duplicates_removed']}")
@@ -1984,6 +2134,12 @@ def main():
                          help="Flag/remove 'persistent' in negative states (-1/-2/-3), "
                               "where it has no effect.")
     parser.add_argument('--no-negative-persistent', dest='negative_persistent',
+                         action='store_false')
+    parser.add_argument('--normalize-values', dest='normalize_values', action='store_true',
+                         default=None,
+                         help="Rewrite loose first-letter values to the canonical spelling "
+                              "(postype = frnt -> front). Off by default.")
+    parser.add_argument('--no-normalize-values', dest='normalize_values',
                          action='store_false')
     parser.add_argument('--prune-cmd', dest='prune_cmd', action='store_true', default=None)
     parser.add_argument('--no-prune-cmd', dest='prune_cmd', action='store_false')
@@ -2035,6 +2191,7 @@ def main():
     do_garbage_lines = args.garbage_lines
     do_check_values = args.check_values
     do_negative_persistent = args.negative_persistent
+    do_normalize_values = args.normalize_values
     do_prune_cmd = args.prune_cmd
     do_dedupe_cmd = args.dedupe_cmd
     do_dedupe_actions = args.dedupe_actions
@@ -2063,6 +2220,12 @@ def main():
                 "[CNS] Normalise [State] header casing and renumber to match the "
                 "enclosing Statedef?"
             )
+        if do_normalize_values is None:
+            do_normalize_values = ask(
+                "[CNS] Rewrite loose first-letter values to the canonical spelling "
+                "(e.g. postype = frnt -> front)? Some people use odd spellings on purpose.",
+                default=False
+            )
         if do_prune_cmd is None:
             do_prune_cmd = ask(
                 "[CMD] Remove unknown/invalid parameters from Command/Remap/Defaults sections?"
@@ -2075,6 +2238,7 @@ def main():
             )
     else:
         do_prune = do_dedupe = do_headers = do_check_values = do_negative_persistent = False
+        do_normalize_values = False
         do_prune_cmd = do_dedupe_cmd = False
 
     # Garbage-line handling is global - it runs across CNS+CMD text and,
@@ -2157,6 +2321,7 @@ def main():
 
     totals = {'pruned': 0, 'duplicates_removed': 0, 'headers_normalized': 0,
               'invalid_values_removed': 0, 'negative_persistent_removed': 0,
+              'values_normalized': 0,
               'garbage_lines_handled': 0, 'air_garbage_lines_handled': 0,
               'cmd_pruned': 0, 'cmd_duplicates_removed': 0,
               'duplicate_actions_removed': 0, 'empty_actions_baked': 0,
@@ -2184,7 +2349,8 @@ def main():
                     removal_mode, args.backup, do_diff=args.diff, dry_run=args.dry_run,
                     do_check_values=do_check_values,
                     do_remove_tagged_lines=args.remove_tagged_lines,
-                    do_negative_persistent=do_negative_persistent
+                    do_negative_persistent=do_negative_persistent,
+                    do_normalize_values=do_normalize_values
                 )
         except FileNotFoundError:
             print(f"Error: File '{input_file}' not found.")
