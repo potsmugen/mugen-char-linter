@@ -203,45 +203,56 @@ class CnsProcessingTests(unittest.TestCase):
         self.assertIn('; postype = fluffy', output)
         self.assertEqual(stats['values_normalized'], 0)
         self.assertEqual(stats['duplicates_removed'], 1)
-    def test_hitflag_ignored_characters_keep_behavior_in_each_mode(self):
-        content = '[State 1]\ntype = HitDef\nhitflag = MAN ; c\nguardflag = ha\n'
-        out, log, stats = linter.process_file(
-            content, False, False, False, False, 'comment', True
-        )
-        self.assertIn('; hitflag = MAN ; c\nhitflag = MA ; c\n', out)
-        self.assertIn('guardflag = ha\n', out)
-        self.assertEqual(stats['invalid_values_removed'], 1)
-        self.assertIn('[CNS Invalid Value]', log[0])
+    def test_hitflag_maybe_is_dropped_but_behavior_stays_in_each_mode(self):
+        content = '[State 1]\ntype = HitDef\nhitflag = MAYBE ; c\nguardflag = ha\n'
+        for mode in ('comment', 'delete', 'tag'):
+            out, log, stats = linter.process_file(
+                content, False, False, False, False, mode,
+                do_clean_ignored_text=True
+            )
+            self.assertEqual(stats['ignored_text_cleaned'], 1)
+            self.assertEqual(stats['invalid_values_removed'], 0)
+            self.assertIn('[CNS Ignored Text]', log[0])
+            self.assertIn('hitflag = MA ; c\n', out)
+            self.assertIn('guardflag = ha\n', out)
         out, _, _ = linter.process_file(
-            content, False, False, False, False, 'delete', True
+            content, False, False, False, False, 'comment',
+            do_clean_ignored_text=True
         )
-        self.assertNotIn('MAN', out)
-        self.assertIn('hitflag = MA ; c\n', out)
+        self.assertIn('; hitflag = MAYBE ; c\nhitflag = MA ; c\n', out)
         out, _, _ = linter.process_file(
-            content, False, False, False, False, 'tag', True
+            content, False, False, False, False, 'delete',
+            do_clean_ignored_text=True
         )
-        self.assertIn('; [CNS Invalid Value] hitflag = MAN ; c\nhitflag = MA ; c\n', out)
+        self.assertNotIn('MAYBE', out)
+        out, _, _ = linter.process_file(
+            content, False, False, False, False, 'tag',
+            do_clean_ignored_text=True
+        )
+        self.assertIn('; [CNS Ignored Text] hitflag = MAYBE ; c\nhitflag = MA ; c\n', out)
 
     def test_hitflag_spaces_commas_valid_and_all_invalid_are_left_alone(self):
         content = (
-            '[State 1]\ntype = HitDef\nhitflag = M, A F\nguardflag = X\n'
+            '[State 1]\ntype = HitDef\nhitflag = M, A F\nguardflag = BROKEN\n'
             '[State 2]\ntype = ReversalDef\nhitflag = -P+\n'
         )
         out, log, stats = linter.process_file(
-            content, False, False, False, False, 'comment', True
+            content, False, False, False, False, 'comment',
+            do_clean_ignored_text=True
         )
         self.assertEqual(out, content)
-        self.assertEqual(stats['invalid_values_removed'], 0)
+        self.assertEqual(stats['ignored_text_cleaned'], 0)
 
-    def test_hitflag_check_needs_check_values_and_known_type(self):
-        content = '[State 1]\ntype = HitDef\nhitflag = MAN\n'
+    def test_hitflag_cleanup_needs_its_own_toggle_and_known_type(self):
+        content = '[State 1]\ntype = HitDef\nhitflag = MAYBE\n'
         out, _, stats = linter.process_file(
-            content, False, False, False, False, 'comment', False
+            content, True, True, True, False, 'comment', True, True, True
         )
         self.assertEqual(out, content)
-        other = '[State 1]\ntype = Explod\nhitflag = MAN\n'
+        other = '[State 1]\ntype = Explod\nhitflag = MAYBE\n'
         out, _, stats = linter.process_file(
-            other, False, False, False, False, 'comment', True
+            other, False, False, False, False, 'comment',
+            do_clean_ignored_text=True
         )
         self.assertEqual(out, other)
 
