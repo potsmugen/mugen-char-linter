@@ -129,6 +129,139 @@ class CnsProcessingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             linter.process_file('', False, False, False, False, 'invalid')
 
+    def test_normalize_values_rewrites_loose_first_letters(self):
+        content = (
+            '[Statedef 200]\n'
+            'type = sausage ; keep me\n'
+            'movetype=unicorn\n'
+            '[State 200, a]\n'
+            'type = Explod\n'
+            'postype = fluffy\n'
+            '[State 200, b]\n'
+            'type = Explod\n'
+            'postype = p2potato\n'
+            '[State 200, c]\n'
+            'type = HitDef\n'
+            'animtype = llama\n'
+            'ground.type = hippo\n'
+            '[State 200, d]\n'
+            'type = StateTypeSet\n'
+            'statetype = cheese\n'
+        )
+        output, log, stats = linter.process_file(
+            content, False, False, False, False, 'comment', False, False, True
+        )
+        self.assertIn('type = S ; keep me\n', output)
+        self.assertIn('movetype=U\n', output)
+        self.assertIn('postype = front\n', output)
+        self.assertIn('postype = p2\n', output)
+        self.assertIn('animtype = light\n', output)
+        self.assertIn('ground.type = high\n', output)
+        self.assertIn('statetype = C\n', output)
+        self.assertEqual(stats['values_normalized'], 7)
+        self.assertTrue(all('[CNS Normalized Value]' in line for line in log))
+
+    def test_normalize_values_is_off_by_default(self):
+        content = '[State 1]\ntype = Explod\npostype = fluffy\n'
+        output, log, stats = linter.process_file(
+            content, False, False, False, False, 'comment'
+        )
+        self.assertEqual(output, content)
+        self.assertEqual(stats['values_normalized'], 0)
+
+    def test_normalize_values_leaves_valid_spellings_alone(self):
+        content = (
+            '[Statedef 200]\ntype = s\nmovetype = Idle\nphysics = stand\n'
+            '[State 1]\ntype = Explod\npostype = Front\n'
+            '[State 2]\ntype = Explod\npostype = P2\n'
+            '[State 3]\ntype = HitDef\nanimtype = Up\n'
+        )
+        output, log, stats = linter.process_file(
+            content, False, False, False, False, 'comment', False, False, True
+        )
+        self.assertEqual(output, content)
+        self.assertEqual(stats['values_normalized'], 0)
+
+    def test_normalize_values_skips_negative_statedef_and_bad_letters(self):
+        content = (
+            '[Statedef -1]\ntype = stnd\n'
+            '[State -1, a]\ntype = HitDef\nanimtype = zzz\n'
+        )
+        output, log, stats = linter.process_file(
+            content, False, False, False, False, 'comment', False, False, True
+        )
+        self.assertEqual(output, content)
+        self.assertEqual(stats['values_normalized'], 0)
+
+    def test_normalize_values_does_not_rewrite_removed_duplicates(self):
+        content = (
+            '[State 1]\ntype = Explod\npostype = front\npostype = fluffy\n'
+        )
+        output, log, stats = linter.process_file(
+            content, False, True, False, False, 'comment', False, False, True
+        )
+        self.assertIn('; postype = fluffy', output)
+        self.assertEqual(stats['values_normalized'], 0)
+        self.assertEqual(stats['duplicates_removed'], 1)
+    def test_hitflag_ignored_characters_keep_behavior_in_each_mode(self):
+        content = '[State 1]\ntype = HitDef\nhitflag = MAN ; c\nguardflag = ha\n'
+        out, log, stats = linter.process_file(
+            content, False, False, False, False, 'comment', True
+        )
+        self.assertIn('; hitflag = MAN ; c\nhitflag = MA ; c\n', out)
+        self.assertIn('guardflag = ha\n', out)
+        self.assertEqual(stats['invalid_values_removed'], 1)
+        self.assertIn('[CNS Invalid Value]', log[0])
+        out, _, _ = linter.process_file(
+            content, False, False, False, False, 'delete', True
+        )
+        self.assertNotIn('MAN', out)
+        self.assertIn('hitflag = MA ; c\n', out)
+        out, _, _ = linter.process_file(
+            content, False, False, False, False, 'tag', True
+        )
+        self.assertIn('; [CNS Invalid Value] hitflag = MAN ; c\nhitflag = MA ; c\n', out)
+
+    def test_hitflag_spaces_commas_valid_and_all_invalid_are_left_alone(self):
+        content = (
+            '[State 1]\ntype = HitDef\nhitflag = M, A F\nguardflag = X\n'
+            '[State 2]\ntype = ReversalDef\nhitflag = -P+\n'
+        )
+        out, log, stats = linter.process_file(
+            content, False, False, False, False, 'comment', True
+        )
+        self.assertEqual(out, content)
+        self.assertEqual(stats['invalid_values_removed'], 0)
+
+    def test_hitflag_check_needs_check_values_and_known_type(self):
+        content = '[State 1]\ntype = HitDef\nhitflag = MAN\n'
+        out, _, stats = linter.process_file(
+            content, False, False, False, False, 'comment', False
+        )
+        self.assertEqual(out, content)
+        other = '[State 1]\ntype = Explod\nhitflag = MAN\n'
+        out, _, stats = linter.process_file(
+            other, False, False, False, False, 'comment', True
+        )
+        self.assertEqual(out, other)
+
+    def test_normalize_values_handles_original_per_removal_mode(self):
+        content = '[State 1]\ntype = Explod\npostype = fluffy ; c\n'
+        out, log, _ = linter.process_file(
+            content, False, False, False, False, 'comment', False, False, True
+        )
+        self.assertIn('; postype = fluffy ; c\npostype = front ; c\n', out)
+        self.assertIn('original commented out', log[0])
+        out, log, _ = linter.process_file(
+            content, False, False, False, False, 'tag', False, False, True
+        )
+        self.assertIn('; [CNS Normalized Value] postype = fluffy ; c\npostype = front ; c\n', out)
+        out, log, _ = linter.process_file(
+            content, False, False, False, False, 'delete', False, False, True
+        )
+        self.assertNotIn('fluffy', out)
+        self.assertIn('postype = front ; c\n', out)
+        self.assertIn('original deleted', log[0])
 
 class CmdAndAirTests(unittest.TestCase):
     def test_cmd_dedupe_is_scoped_to_each_block(self):

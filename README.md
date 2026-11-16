@@ -23,6 +23,10 @@ made for Ikemen GO, since Ikemen-only features may look like mistakes to it.
   `trans` or `postype`), values M.U.G.E.N doesn't accept.
 - **No-op `persistent`** — in negative states (-1, -2, -3), `persistent`
   does nothing, so it's flagged.
+- **Loose first-letter values** (off by default) — M.U.G.E.N reads only the first
+  letter of values like `postype` or `animtype`, so `frnt` works. This rewrites
+  such spellings to the proper form (`front`). The original line is commented out
+  (or deleted, per your choice) and also stays in the `.bak`.
 - **Mismatched state numbers** — `[State]` lines that don't match the
   `[Statedef]` they belong to.
 - **Command file cleanup** — unknown or duplicate entries in `.cmd` commands,
