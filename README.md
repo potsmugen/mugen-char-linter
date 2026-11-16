@@ -27,9 +27,12 @@ made for Ikemen GO, since Ikemen-only features may look like mistakes to it.
   letter of values like `postype` or `animtype`, so `frnt` works. This rewrites
   such spellings to the proper form (`front`). The original line is commented out
   (or deleted, per your choice) and also stays in the `.bak`.
-- **Ignored text in flags** — characters in `hitflag`/`guardflag` that M.U.G.E.N
-  skips (like the `N` in `hitflag = MAN`). The original line is commented out (or
-  deleted) and a cleaned line is kept, so nothing changes in game.
+- **Invalid flags** — text M.U.G.E.N silently skips in `hitflag`/`guardflag`
+  (like the `N` in `hitflag = MAN`) and in `attr` values (`HitDef`, `Projectile`,
+  `ReversalDef`, `HitBy`/`NotHitBy`, `HitOverride`), where a bad or malformed item
+  and everything after it is ignored (`attr = S, NA, XX, SA` acts as `S, NA`). The
+  original line is commented out (or deleted) and a cleaned line is kept, so
+  nothing changes in game.
 - **Mismatched state numbers** — `[State]` lines that don't match the
   `[Statedef]` they belong to.
 - **Command file cleanup** — unknown or duplicate entries in `.cmd` commands,

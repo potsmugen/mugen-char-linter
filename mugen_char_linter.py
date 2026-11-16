@@ -644,6 +644,96 @@ def clean_hitflag_value(value: str) -> Optional[Tuple[str, str]]:
         return None
     return cleaned, ''.join(dict.fromkeys(bad))
 
+
+# attr strings (HitDef/Projectile/ReversalDef `attr`, ReversalDef
+# `reversal.attr`, HitBy/NotHitBy `value`/`value2`, HitOverride `attr`): all
+# go through HitDefAttr_Parse in the MUGEN 1.1b1 source. State letters (A C S)
+# come first, then comma-separated classes like NA, ST, HP. It counts items up
+# to the first bad or malformed one; that item and everything after it are
+# silently dropped. A bad state letter is an engine load error, so those lines
+# are left alone (lint only).
+_ATTR_KEYS_BY_TYPE = {
+    'hitdef': frozenset({'attr'}),
+    'projectile': frozenset({'attr'}),
+    'reversaldef': frozenset({'attr', 'reversal.attr'}),
+    'hitby': frozenset({'value', 'value2'}),
+    'nothitby': frozenset({'value', 'value2'}),
+    'hitoverride': frozenset({'attr'}),
+}
+_ATTR_BLANKS = ' \t\n\v\f\r'
+
+
+def _c_lower(c: str) -> str:
+    return c.lower() if c.isascii() else c
+
+
+def _c_alpha(c: str) -> bool:
+    return c.isascii() and c.isalpha()
+
+
+def attr_used_end(value: str) -> Optional[int]:
+    """Index just past the part of an attr value the engine uses, or None for
+    a bad state letter (engine load error). Port of HitDefAttr_Parse."""
+    n = len(value)
+
+    def at(k: int) -> str:
+        return value[k] if k < n else '\0'
+
+    i = 0
+    if _c_alpha(at(0)):
+        while True:
+            if _c_lower(at(i)) not in ('a', 'c', 's'):
+                return None
+            i += 1
+            if not _c_alpha(at(i)):
+                break
+    pending = i
+    while at(i) in _ATTR_BLANKS:
+        i += 1
+    if i >= n:
+        return n
+    good_end = pending
+    while True:
+        while at(i) in _ATTR_BLANKS:
+            i += 1
+        good_end = pending
+        if at(i) != ',':
+            break
+        i += 1
+        while at(i) in _ATTR_BLANKS:
+            i += 1
+        if _c_lower(at(i)) not in ('n', 's', 'h', 'a'):
+            break
+        second = _c_lower(at(i + 1))
+        if second in ('\0', '\t', ' ', ','):
+            pass
+        elif second in ('a', 't', 'p'):
+            i += 1
+        else:
+            break
+        nxt = at(i + 1)
+        if nxt.isascii() and (nxt.isalnum() or nxt == '_'):
+            break
+        pending = i + 1
+        i += 1
+    return good_end
+
+
+def clean_attr_value(value: str) -> Optional[Tuple[str, str]]:
+    """(cleaned value, dropped text) for an attr value with trailing items the
+    engine drops, else None. Trailing commas and whitespace are harmless and
+    not reported. None as well for a bad state letter or when nothing would
+    be left."""
+    v = value.strip()
+    end = attr_used_end(v)
+    if end is None:
+        return None
+    dropped = v[end:].strip(_ATTR_BLANKS + ',')
+    cleaned = v[:end]
+    if not dropped or not cleaned.strip():
+        return None
+    return cleaned, dropped
+
 # ----------------------------------------------------------------------
 # Shared parsing helpers
 # ----------------------------------------------------------------------
@@ -971,7 +1061,7 @@ def discover_air_file_from_def(def_path: str) -> Optional[str]:
 
 LINTER_TAG_NAMES = (
     'CNS Unknown Parameter', 'CNS Invalid Value', 'CNS Duplicate Parameter',
-    'CNS Negative-State Persistent', 'CNS Normalized Value', 'CNS Ignored Text',
+    'CNS Negative-State Persistent', 'CNS Normalized Value', 'CNS Invalid Flag',
     'CNS Garbage Line', 'CMD Unknown Parameter', 'CMD Duplicate Parameter',
     'AIR Duplicate Action', 'AIR Garbage Line',
 )
@@ -1001,7 +1091,7 @@ def process_file(content: str, do_prune: bool, do_dedupe: bool, do_headers: bool
                   do_garbage_lines: bool, removal_mode: str = 'comment',
                   do_check_values: bool = False, do_negative_persistent: bool = False,
                   do_normalize_values: bool = False,
-                  do_clean_ignored_text: bool = False
+                  do_clean_invalid_flags: bool = False
                   ) -> Tuple[str, List[str], Dict[str, int]]:
     """
     removal_mode: 'delete' (drop flagged lines entirely), 'comment' (turn
@@ -1021,8 +1111,8 @@ def process_file(content: str, do_prune: bool, do_dedupe: bool, do_headers: bool
     do_normalize_values: rewrite loose first-letter values to the canonical
     spelling (postype = frnt -> front). The original line is handled per
     removal_mode and the rewritten line is written right after it.
-    do_clean_ignored_text: drop text the engine silently ignores inside a
-    value (hitflag/guardflag). The original line is handled per removal_mode
+    do_clean_invalid_flags: drop text the engine silently ignores inside a
+    value (hitflag/guardflag characters, trailing attr items). The original line is handled per removal_mode
     and a cleaned copy is written right after it.
     """
     validate_removal_mode(removal_mode)
@@ -1037,7 +1127,7 @@ def process_file(content: str, do_prune: bool, do_dedupe: bool, do_headers: bool
         'invalid_values_removed': 0,
         'negative_persistent_removed': 0,
         'values_normalized': 0,
-        'ignored_text_cleaned': 0,
+        'invalid_flags_cleaned': 0,
     }
     verb = "commented out" if removal_mode in ('comment', 'tag') else "deleted"
 
@@ -1170,22 +1260,34 @@ def process_file(content: str, do_prune: bool, do_dedupe: bool, do_headers: bool
                     if new_raw is not None:
                         normalized_lines[idx] = (new_raw, value, new_value)
 
-        # --- 3c. hitflag/guardflag characters the engine ignores. Keeps the
-        #        behavior: the original line is handled per removal_mode and
-        #        a cleaned copy is written. Own toggle, not the invalid-values one. ---
-        hitflag_fixes: Dict[int, Tuple[str, str, str]] = {}
-        if do_clean_ignored_text and ctrl_type in _HITFLAG_TYPES and not is_statedef_block:
+        # --- 3c. hitflag/guardflag characters and attr items the engine
+        #        ignores. Keeps the behavior: the original line is handled per
+        #        removal_mode and a cleaned copy is written. Own toggle, not
+        #        the invalid-values one. ---
+        hitflag_fixes: Dict[int, Tuple[str, str, str, str]] = {}
+        if do_clean_invalid_flags and ctrl_type and not is_statedef_block:
+            flag_keys = _HITFLAG_KEYS if ctrl_type in _HITFLAG_TYPES else frozenset()
+            attr_keys = _ATTR_KEYS_BY_TYPE.get(ctrl_type, frozenset())
             for idx, (key, raw, lineno) in enumerate(block_lines):
-                if (key is None or key.lower() not in _HITFLAG_KEYS
-                        or idx in invalid_indices or idx in duplicate_indices):
+                if key is None or idx in invalid_indices or idx in duplicate_indices:
                     continue
+                lkey = key.lower()
                 _, value = split_key_value(strip_comment(raw))
-                cleaned = clean_hitflag_value(value) if value else None
+                if not value:
+                    continue
+                if lkey in flag_keys:
+                    cleaned = clean_hitflag_value(value)
+                    what = 'character(s)'
+                elif lkey in attr_keys:
+                    cleaned = clean_attr_value(value)
+                    what = 'text'
+                else:
+                    continue
                 if cleaned is None:
                     continue
                 new_raw = replace_value(raw, cleaned[0])
                 if new_raw is not None:
-                    hitflag_fixes[idx] = (new_raw, cleaned[0], cleaned[1])
+                    hitflag_fixes[idx] = (new_raw, cleaned[0], cleaned[1], what)
 
         # --- 4. Emit ---
         new_lines.append(header_line)
@@ -1232,15 +1334,15 @@ def process_file(content: str, do_prune: bool, do_dedupe: bool, do_headers: bool
                     new_lines.append(comment_out(raw, tag))
                 continue
             if idx in hitflag_fixes:
-                new_raw, cleaned_value, bad_chars = hitflag_fixes[idx]
-                stats['ignored_text_cleaned'] += 1
+                new_raw, cleaned_value, bad_chars, what = hitflag_fixes[idx]
+                stats['invalid_flags_cleaned'] += 1
                 removed_log.append(
-                    f"Line {lineno}: [CNS Ignored Text] {verb} '{key}' with ignored "
-                    f"character(s) '{bad_chars}', kept as '{cleaned_value}' "
+                    f"Line {lineno}: [CNS Invalid Flag] {verb} '{key}' with ignored "
+                    f"{what} '{bad_chars}', kept as '{cleaned_value}' "
                     f"(type={sctrl_display}) from {block_header}: {raw.strip()}"
                 )
                 if removal_mode in ('comment', 'tag'):
-                    tag = 'CNS Ignored Text' if removal_mode == 'tag' else None
+                    tag = 'CNS Invalid Flag' if removal_mode == 'tag' else None
                     new_lines.append(comment_out(raw, tag))
                 new_lines.append(new_raw)
                 continue
@@ -2033,7 +2135,7 @@ def run_cns_file(input_file: str, output_file: str, do_prune: bool, do_dedupe: b
                   do_check_values: bool = False, do_remove_tagged_lines: bool = False,
                   do_negative_persistent: bool = False,
                   do_normalize_values: bool = False,
-                  do_clean_ignored_text: bool = False
+                  do_clean_invalid_flags: bool = False
                   ) -> Tuple[List[str], Dict[str, int], Optional[str], Optional[str], bool]:
     """
     Runs the CNS/state fixer and the CMD/commands fixer in sequence - they
@@ -2052,7 +2154,7 @@ def run_cns_file(input_file: str, output_file: str, do_prune: bool, do_dedupe: b
     step1, log1, stats1 = process_file(
         content, do_prune, do_dedupe, do_headers, do_garbage_lines, removal_mode,
         do_check_values, do_negative_persistent, do_normalize_values,
-        do_clean_ignored_text
+        do_clean_invalid_flags
     )
     new_content, log2, stats2 = process_cmd_file(
         step1, do_prune_cmd, do_dedupe_cmd, removal_mode
@@ -2149,7 +2251,7 @@ def render_batch_summary(*, totals: Dict[str, int], has_cns: bool, has_air: bool
                    f"{totals.get('negative_persistent_removed', 0)}")
         out.append(f"  {'State headers normalised:':<{W}}{totals['headers_normalized']}")
         out.append(f"  {'CNS values normalised:':<{W}}{totals.get('values_normalized', 0)}")
-        out.append(f"  {'CNS ignored text cleaned:':<{W}}{totals.get('ignored_text_cleaned', 0)}")
+        out.append(f"  {'CNS invalid flags cleaned:':<{W}}{totals.get('invalid_flags_cleaned', 0)}")
         out.append(f"  {'CMD unknown parameters removed:':<{W}}{totals['cmd_pruned']}")
         out.append(f"  {'CMD duplicate parameters removed:':<{W}}"
                    f"{totals['cmd_duplicates_removed']}")
@@ -2203,11 +2305,11 @@ def main():
                               "(postype = frnt -> front). Off by default.")
     parser.add_argument('--no-normalize-values', dest='normalize_values',
                          action='store_false')
-    parser.add_argument('--clean-ignored-text', dest='clean_ignored_text',
+    parser.add_argument('--clean-invalid-flags', dest='clean_invalid_flags',
                          action='store_true', default=None,
                          help="Drop text the engine silently ignores inside hitflag/"
-                              "guardflag values, keeping a cleaned line.")
-    parser.add_argument('--no-clean-ignored-text', dest='clean_ignored_text',
+                              "guardflag/attr values, keeping a cleaned line.")
+    parser.add_argument('--no-clean-invalid-flags', dest='clean_invalid_flags',
                          action='store_false')
     parser.add_argument('--prune-cmd', dest='prune_cmd', action='store_true', default=None)
     parser.add_argument('--no-prune-cmd', dest='prune_cmd', action='store_false')
@@ -2260,7 +2362,7 @@ def main():
     do_check_values = args.check_values
     do_negative_persistent = args.negative_persistent
     do_normalize_values = args.normalize_values
-    do_clean_ignored_text = args.clean_ignored_text
+    do_clean_invalid_flags = args.clean_invalid_flags
     do_prune_cmd = args.prune_cmd
     do_dedupe_cmd = args.dedupe_cmd
     do_dedupe_actions = args.dedupe_actions
@@ -2289,9 +2391,9 @@ def main():
                 "[CNS] Normalise [State] header casing and renumber to match the "
                 "enclosing Statedef?"
             )
-        if do_clean_ignored_text is None:
-            do_clean_ignored_text = ask(
-                "[CNS] Drop text the engine ignores inside hitflag/guardflag values "
+        if do_clean_invalid_flags is None:
+            do_clean_invalid_flags = ask(
+                "[CNS] Drop text the engine ignores inside hitflag/guardflag/attr values "
                 "(e.g. the N in hitflag = MAN), keeping a cleaned line?"
             )
         if do_normalize_values is None:
@@ -2312,7 +2414,7 @@ def main():
             )
     else:
         do_prune = do_dedupe = do_headers = do_check_values = do_negative_persistent = False
-        do_normalize_values = do_clean_ignored_text = False
+        do_normalize_values = do_clean_invalid_flags = False
         do_prune_cmd = do_dedupe_cmd = False
 
     # Garbage-line handling is global - it runs across CNS+CMD text and,
@@ -2360,7 +2462,7 @@ def main():
     if removal_mode is None:
         any_removal_possible = (do_prune or do_dedupe or do_garbage_lines
                                   or do_check_values or do_negative_persistent
-                                  or do_normalize_values or do_clean_ignored_text
+                                  or do_normalize_values or do_clean_invalid_flags
                                   or do_prune_cmd or do_dedupe_cmd
                                   or do_dedupe_actions or do_bake)
         if any_removal_possible and not args.yes:
@@ -2396,7 +2498,7 @@ def main():
 
     totals = {'pruned': 0, 'duplicates_removed': 0, 'headers_normalized': 0,
               'invalid_values_removed': 0, 'negative_persistent_removed': 0,
-              'values_normalized': 0, 'ignored_text_cleaned': 0,
+              'values_normalized': 0, 'invalid_flags_cleaned': 0,
               'garbage_lines_handled': 0, 'air_garbage_lines_handled': 0,
               'cmd_pruned': 0, 'cmd_duplicates_removed': 0,
               'duplicate_actions_removed': 0, 'empty_actions_baked': 0,
@@ -2426,7 +2528,7 @@ def main():
                     do_remove_tagged_lines=args.remove_tagged_lines,
                     do_negative_persistent=do_negative_persistent,
                     do_normalize_values=do_normalize_values,
-                    do_clean_ignored_text=do_clean_ignored_text
+                    do_clean_invalid_flags=do_clean_invalid_flags
                 )
         except FileNotFoundError:
             print(f"Error: File '{input_file}' not found.")

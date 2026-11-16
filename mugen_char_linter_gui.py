@@ -149,11 +149,12 @@ class MugenToolkitGUI(tk.Tk):
         self.do_headers = tk.BooleanVar(value=True)
         self.do_check_values = tk.BooleanVar(value=True)
         self.do_negative_persistent = tk.BooleanVar(value=True)
-        self.do_clean_ignored_text = tk.BooleanVar(value=True)
+        self.do_clean_invalid_flags = tk.BooleanVar(value=True)
         self.do_normalize_values = tk.BooleanVar(value=False)
-        self._cns_vars = [self.do_prune, self.do_dedupe, self.do_check_values,
-                          self.do_negative_persistent, self.do_headers,
-                          self.do_clean_ignored_text, self.do_normalize_values]
+        self._cns_vars = [self.do_prune, self.do_check_values,
+                          self.do_clean_invalid_flags, self.do_dedupe,
+                          self.do_negative_persistent, self.do_normalize_values,
+                          self.do_headers]
 
         # CMD (.cmd's own Command/Remap/Defaults sections) fixers
         self.do_prune_cmd = tk.BooleanVar(value=True)
@@ -253,29 +254,30 @@ class MugenToolkitGUI(tk.Tk):
         self._check(cns_frame, "Unknown parameters", self.do_prune,
                     "Parameters that aren't recognized as valid for the type of state "
                     "controller, like typos or parameters from other state controller types.")
-        self._check(cns_frame, "Duplicate parameters", self.do_dedupe,
-                    "When a parameter appears more than once in the same state controller, "
-                    "keep only the first one.")
         self._check(cns_frame, "Invalid values", self.do_check_values,
                     "Values that aren't recognized as valid for parameters with a fixed list "
                     "of options.")
-        self._check(cns_frame, "No-op persistent", self.do_negative_persistent,
+        self._check(cns_frame, "Invalid flags",
+                    self.do_clean_invalid_flags,
+                    "Drop text the game ignores inside hitflag, guardflag and attr values, "
+                    "like the N in hitflag = MAN or the XX in attr = S, NA, XX. Behavior stays "
+                    "the same: the original line is handled per the removal mode and a cleaned "
+                    "line is kept.")
+        self._check(cns_frame, "Duplicate parameters", self.do_dedupe,
+                    "When a parameter appears more than once in the same state controller, "
+                    "keep only the first one.")
+        self._check(cns_frame, "Persistent in negative states", self.do_negative_persistent,
                     "'persistent' does nothing in negative states (-1, -2, -3), so it's "
                     "removed there.")
-        self._check(cns_frame, "Normalize state headers", self.do_headers,
-                    "Make each [State] header use the number of the [Statedef] it belongs to, "
-                    "and tidy its formatting.")
-        self._check(cns_frame, "Invalid flags",
-                    self.do_clean_ignored_text,
-                    "Drop text the game ignores inside hitflag and guardflag values, like the "
-                    "N in hitflag = MAN. Behavior stays the same: the original line is handled "
-                    "per the removal mode and a cleaned line is kept.")
         self._check(cns_frame, "Normalize first-letter values",
                     self.do_normalize_values,
                     "Rewrite loosely spelled values to the proper form, like postype = frnt "
                     "to postype = front. "
                     "The engine reads only the first letter, so behavior stays the same. "
                     "Off by default, since some people spell these on purpose.")
+        self._check(cns_frame, "Normalize state headers", self.do_headers,
+                    "Make each [State] header use the number of the [Statedef] it belongs to, "
+                    "and tidy its formatting.")
 
         cmd_frame = ttk.LabelFrame(fixers_row, text="CMD checks")
         cmd_frame.pack(side="left", fill="both", expand=True, padx=GAP_S)
@@ -594,7 +596,7 @@ class MugenToolkitGUI(tk.Tk):
 
         totals = {'pruned': 0, 'duplicates_removed': 0, 'headers_normalized': 0,
                   'invalid_values_removed': 0, 'negative_persistent_removed': 0,
-                  'values_normalized': 0, 'ignored_text_cleaned': 0,
+                  'values_normalized': 0, 'invalid_flags_cleaned': 0,
                   'garbage_lines_handled': 0, 'air_garbage_lines_handled': 0,
                   'cmd_pruned': 0, 'cmd_duplicates_removed': 0,
                   'duplicate_actions_removed': 0, 'empty_actions_baked': 0,
@@ -624,7 +626,7 @@ class MugenToolkitGUI(tk.Tk):
                         self.do_remove_tagged_lines.get(),
                         self.do_negative_persistent.get(),
                         self.do_normalize_values.get(),
-                        self.do_clean_ignored_text.get()
+                        self.do_clean_invalid_flags.get()
                     )
             except Exception as e:  # windowed app: never fail silently
                 self._log(f"=== {input_file} ===")
