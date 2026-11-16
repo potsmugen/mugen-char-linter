@@ -208,28 +208,28 @@ class CnsProcessingTests(unittest.TestCase):
         for mode in ('comment', 'delete', 'tag'):
             out, log, stats = linter.process_file(
                 content, False, False, False, False, mode,
-                do_clean_ignored_text=True
+                do_clean_invalid_flags=True
             )
-            self.assertEqual(stats['ignored_text_cleaned'], 1)
+            self.assertEqual(stats['invalid_flags_cleaned'], 1)
             self.assertEqual(stats['invalid_values_removed'], 0)
-            self.assertIn('[CNS Ignored Text]', log[0])
+            self.assertIn('[CNS Invalid Flag]', log[0])
             self.assertIn('hitflag = MA ; c\n', out)
             self.assertIn('guardflag = ha\n', out)
         out, _, _ = linter.process_file(
             content, False, False, False, False, 'comment',
-            do_clean_ignored_text=True
+            do_clean_invalid_flags=True
         )
         self.assertIn('; hitflag = MAYBE ; c\nhitflag = MA ; c\n', out)
         out, _, _ = linter.process_file(
             content, False, False, False, False, 'delete',
-            do_clean_ignored_text=True
+            do_clean_invalid_flags=True
         )
         self.assertNotIn('MAYBE', out)
         out, _, _ = linter.process_file(
             content, False, False, False, False, 'tag',
-            do_clean_ignored_text=True
+            do_clean_invalid_flags=True
         )
-        self.assertIn('; [CNS Ignored Text] hitflag = MAYBE ; c\nhitflag = MA ; c\n', out)
+        self.assertIn('; [CNS Invalid Flag] hitflag = MAYBE ; c\nhitflag = MA ; c\n', out)
 
     def test_hitflag_spaces_commas_valid_and_all_invalid_are_left_alone(self):
         content = (
@@ -238,10 +238,10 @@ class CnsProcessingTests(unittest.TestCase):
         )
         out, log, stats = linter.process_file(
             content, False, False, False, False, 'comment',
-            do_clean_ignored_text=True
+            do_clean_invalid_flags=True
         )
         self.assertEqual(out, content)
-        self.assertEqual(stats['ignored_text_cleaned'], 0)
+        self.assertEqual(stats['invalid_flags_cleaned'], 0)
 
     def test_hitflag_cleanup_needs_its_own_toggle_and_known_type(self):
         content = '[State 1]\ntype = HitDef\nhitflag = MAYBE\n'
@@ -252,9 +252,95 @@ class CnsProcessingTests(unittest.TestCase):
         other = '[State 1]\ntype = Explod\nhitflag = MAYBE\n'
         out, _, stats = linter.process_file(
             other, False, False, False, False, 'comment',
-            do_clean_ignored_text=True
+            do_clean_invalid_flags=True
         )
         self.assertEqual(out, other)
+
+    def _clean_flags(self, content, mode='comment'):
+        return linter.process_file(
+            content, False, False, False, False, mode,
+            do_clean_invalid_flags=True
+        )
+
+    def test_attr_bad_item_is_dropped_but_behavior_stays_in_each_mode(self):
+        content = '[State 1]\ntype = HitDef\nattr = S, NA, OOPS, SA ; c\n'
+        for mode in ('comment', 'delete', 'tag'):
+            out, log, stats = self._clean_flags(content, mode)
+            self.assertEqual(stats['invalid_flags_cleaned'], 1)
+            self.assertEqual(stats['invalid_values_removed'], 0)
+            self.assertIn('[CNS Invalid Flag]', log[0])
+            self.assertIn("'OOPS, SA'", log[0])
+            self.assertIn('attr = S, NA ; c\n', out)
+        out, _, _ = self._clean_flags(content, 'comment')
+        self.assertIn('; attr = S, NA, OOPS, SA ; c\nattr = S, NA ; c\n', out)
+        out, _, _ = self._clean_flags(content, 'delete')
+        self.assertNotIn('OOPS', out)
+        out, _, _ = self._clean_flags(content, 'tag')
+        self.assertIn(
+            '; [CNS Invalid Flag] attr = S, NA, OOPS, SA ; c\nattr = S, NA ; c\n', out)
+
+    def test_attr_malformed_item_and_missing_comma_are_dropped(self):
+        for value, kept in (
+            ('S, NA, STNOPE, HP', 'S, NA'),
+            ('S, NA_OOPS', 'S'),
+            ('S, NA WHOOPS', 'S, NA'),
+            ('S, NA, HP,, ST', 'S, NA, HP'),
+            ('S, NA, NOPE', 'S, NA'),
+            ('SCA OOPS, NA', 'SCA'),
+        ):
+            out, _, stats = self._clean_flags(
+                '[State 1]\ntype = HitDef\nattr = %s\n' % value)
+            self.assertEqual(stats['invalid_flags_cleaned'], 1, value)
+            self.assertIn('\nattr = %s\n' % kept, out, value)
+
+    def test_attr_keys_and_controllers_in_scope(self):
+        for ctrl, key in (
+            ('HitDef', 'attr'), ('Projectile', 'attr'), ('ReversalDef', 'attr'),
+            ('ReversalDef', 'reversal.attr'), ('HitBy', 'value'),
+            ('HitBy', 'value2'), ('NotHitBy', 'value'), ('NotHitBy', 'value2'),
+            ('HitOverride', 'attr'),
+        ):
+            content = '[State 1]\ntype = %s\n%s = S, NA, OOPS\n' % (ctrl, key)
+            out, _, stats = self._clean_flags(content)
+            self.assertEqual(stats['invalid_flags_cleaned'], 1, (ctrl, key))
+            self.assertIn('\n%s = S, NA\n' % key, out, (ctrl, key))
+
+    def test_attr_left_alone_cases(self):
+        for content in (
+            # bad state letter: engine load error, lint only
+            '[State 1]\ntype = HitDef\nattr = X, NA, OOPS\n',
+            # valid, with harmless trailing commas and whitespace
+            '[State 1]\ntype = HitDef\nattr = S, NA,  \n',
+            '[State 1]\ntype = HitBy\nvalue = SCA, NA, ST, HP,\n',
+            # nothing would be left
+            '[State 1]\ntype = HitDef\nattr = , NOPE\n',
+            # attr is an expression in the trigger
+            '[State 1]\ntype = ChangeState\ntriggerall = HitDefAttr = S, NA, OOPS\n',
+            # not an attr key for this controller
+            '[State 1]\ntype = Explod\nattr = S, NA, OOPS\n',
+            '[State 1]\ntype = HitDef\nvalue = S, NA, OOPS\n',
+        ):
+            out, _, stats = self._clean_flags(content)
+            self.assertEqual(out, content)
+            self.assertEqual(stats['invalid_flags_cleaned'], 0)
+
+    def test_attr_cleanup_needs_its_own_toggle(self):
+        content = '[State 1]\ntype = HitDef\nattr = S, NA, OOPS\n'
+        out, _, stats = linter.process_file(
+            content, True, True, True, False, 'comment', True, True, True
+        )
+        self.assertEqual(out, content)
+
+    def test_attr_duplicate_keeps_first_and_cleans_only_that(self):
+        content = ('[State 1]\ntype = HitDef\nattr = S, NA, OOPS\n'
+                   'attr = S, NA, NOPE\n')
+        out, _, stats = linter.process_file(
+            content, False, True, False, False, 'comment',
+            do_clean_invalid_flags=True
+        )
+        self.assertEqual(stats['invalid_flags_cleaned'], 1)
+        self.assertEqual(stats['duplicates_removed'], 1)
+        self.assertIn('attr = S, NA\n; attr = S, NA, NOPE\n', out)
 
     def test_normalize_values_handles_original_per_removal_mode(self):
         content = '[State 1]\ntype = Explod\npostype = fluffy ; c\n'
