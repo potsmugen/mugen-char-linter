@@ -216,8 +216,10 @@ SCTRL_PARAMS: Dict[str, Set[str]] = {
     },
     'hitfalldamage': set(),
     'hitfallset': {
-        'value', 'xvel', 'yvel',
-        'velocity',  # the only pair the MUGEN source reads; see AGENTS.md Regressions
+        'value',
+        # xvel/yvel are what the docs list; the engine reads velocity only
+        'xvel', 'yvel',
+        'velocity',  # the real syntax; see AGENTS.md Regressions
     },
     'hitfallvel': set(),
     'hitoverride': {
@@ -308,6 +310,7 @@ SCTRL_PARAMS: Dict[str, Set[str]] = {
     },
     'statetypeset': {
         'statetype', 'movetype', 'physics',
+        'value',  # used when statetype is missing
     },
     'statedef': {
         'type', 'movetype', 'physics', 'anim', 'velset', 'ctrl', 'poweradd',
@@ -465,9 +468,28 @@ def is_var_shorthand_allowed(key: str, ctrl_type: Optional[str]) -> bool:
 
 def is_var_target_key(key: str) -> bool:
     """v/fv/var()/fvar()/sysvar()/sysfvar() all select ONE variable to act on -
-    only the first such key in a var-family block has any effect at runtime."""
+    only one such line in a var-family block is used, see used_var_target()."""
     key = key.lower()
     return key in ('v', 'fv') or VAR_SHORTHAND_RE.match(key) is not None
+
+def used_var_target(targets: List[Tuple[int, str]], has_value: bool,
+                    ctrl_type: Optional[str]) -> Optional[int]:
+    """Index of the target line MUGEN uses, from (index, key) pairs in file order.
+    With a 'value' line it's v, else fv; without one it's the first var(...) line.
+    None if the engine uses none of them."""
+    if has_value:
+        for wanted in ('v', 'fv'):
+            for idx, key in targets:
+                if key.lower() == wanted:
+                    return idx
+        return None
+    # The Parent* versions don't look at sysvar/sysfvar
+    prefixes = (('var', 'fvar') if ctrl_type in ('parentvarset', 'parentvaradd')
+                else ('var', 'fvar', 'sysvar', 'sysfvar'))
+    for idx, key in targets:
+        if key.lower().startswith(prefixes):
+            return idx
+    return None
 
 # Closed-enum params: a key valid for the type but whose value isn't one of
 # these is silently ignored at runtime (dead line), same as an unknown key.
@@ -773,6 +795,24 @@ def split_key_value(line: str) -> Tuple[Optional[str], Optional[str]]:
                 return key, value
     return None, None
 
+def engine_key(key: Optional[str]) -> Optional[str]:
+    """The part of a key MUGEN reads: it stops at the first blank, so
+    'trigger1 time = 0' is trigger1 with the value 0."""
+    if not key or VAR_SHORTHAND_RE.match(key):
+        return key
+    return re.split(r'[ \t\r]', key, maxsplit=1)[0]
+
+def is_malformed_header(line: str) -> bool:
+    """A line starting with '[' that doesn't end with ']'. MUGEN ends the
+    current section there but opens no new one, so what follows is dead.
+    Comments are cut at the first ';' even inside quotes, like the engine does."""
+    stripped = line.split(';', 1)[0].strip(' \t\r')
+    return stripped.startswith('[') and not stripped.endswith(']')
+
+def malformed_header_log(line_num: int, family: str, raw: str) -> str:
+    return (f"Line {line_num}: [{family} Malformed Header] left as is, the engine ignores "
+            f"this header and the lines under it: {raw.strip()}")
+
 def is_any_header_shape(line: str) -> bool:
     """
     True if the line (after stripping any inline comment) is shaped like a
@@ -806,7 +846,7 @@ def is_garbage_line(raw: str) -> bool:
         return False
     if is_comment_line(raw):
         return False
-    if is_any_header_shape(raw):
+    if is_any_header_shape(raw) or is_malformed_header(raw):
         return False
     stripped = strip_comment(raw)
     if stripped == '':
@@ -828,7 +868,7 @@ def is_air_garbage_line(raw: str) -> bool:
         return False
     if is_comment_line(raw):
         return False
-    if is_any_header_shape(raw):
+    if is_any_header_shape(raw) or is_malformed_header(raw):
         return False
     return True
 
@@ -849,7 +889,7 @@ def is_air_element_garbage_line(raw: str) -> bool:
     stripped = raw.split(';', 1)[0].strip()
     if stripped == '':
         return False
-    if is_any_header_shape(raw):
+    if is_any_header_shape(raw) or is_malformed_header(raw):
         return False
     lower = stripped.lower()
     if lower.startswith('clsn'):
@@ -865,6 +905,8 @@ def is_air_element_garbage_line(raw: str) -> bool:
     return True
 
 def is_block_header(line: str) -> bool:
+    if is_malformed_header(line):
+        return False
     stripped = strip_comment(line).lower()
     if not stripped.startswith('[') or not stripped.endswith(']'):
         return False
@@ -1204,33 +1246,38 @@ def process_file(content: str, do_prune: bool, do_dedupe: bool, do_headers: bool
         # --- 3. Dedupe: for each key (excluding triggers), keep only the FIRST
         #        surviving occurrence — later duplicates are dead. On var-family
         #        controllers, v/fv/var()/fvar()/sysvar()/sysfvar() all pick ONE
-        #        target — group them so a second target under a different
-        #        spelling still counts as a duplicate.
+        #        target: keep the one the engine uses, which isn't always the
+        #        first. If it uses none, leave them all alone.
         duplicate_indices: Set[int] = set()
         first_index_for_key: Dict[str, int] = {}
-        VAR_TARGET_GROUP = '\0vartarget'
         if do_dedupe:
-            def dedupe_key(key: str) -> str:
-                if ctrl_type in VAR_SHORTHAND_TYPES and is_var_target_key(key):
-                    return VAR_TARGET_GROUP
-                return key.lower()
+            var_targets: List[Tuple[int, str]] = []
+            if ctrl_type in VAR_SHORTHAND_TYPES:
+                var_targets = [(idx, key) for idx, (key, _, _) in enumerate(block_lines)
+                               if key is not None and is_var_target_key(key)]
+                has_value = any(key is not None and key.lower() == 'value'
+                                for key, _, _ in block_lines)
+                used = used_var_target(var_targets, has_value, ctrl_type)
+                if used is not None:
+                    duplicate_indices.update(idx for idx, _ in var_targets if idx != used)
+            var_target_indices = {idx for idx, _ in var_targets}
 
             def skip(idx, key):
                 return (idx in invalid_indices or idx in invalid_value_indices
                         or idx in negative_persistent_indices
+                        or idx in var_target_indices
                         or key is None or is_trigger_key(key))
 
             for idx, (key, raw, lineno) in enumerate(block_lines):
                 if skip(idx, key):
                     continue
-                dk = dedupe_key(key)
+                dk = key.lower()
                 if dk not in first_index_for_key:
                     first_index_for_key[dk] = idx
             for idx, (key, raw, lineno) in enumerate(block_lines):
                 if skip(idx, key):
                     continue
-                dk = dedupe_key(key)
-                if first_index_for_key[dk] != idx:
+                if first_index_for_key[key.lower()] != idx:
                     duplicate_indices.add(idx)
 
         # --- 3b. Opt-in: rewrite loose first-letter values (frnt -> front).
@@ -1389,13 +1436,21 @@ def process_file(content: str, do_prune: bool, do_dedupe: bool, do_headers: bool
                 i += 1
                 continue
 
-        if in_block and is_any_header_shape(raw):
+        if in_block and (is_any_header_shape(raw) or is_malformed_header(raw)):
             # Any section header ends the block ([Command] after [State -1] etc.).
             flush_block()
             in_block = False
             block_lines = []
             ctrl_type = None
             is_statedef_block = False
+            continue
+
+        if is_malformed_header(raw):
+            # Never comment it out: the lines under it would join the block above
+            if do_garbage_lines:
+                removed_log.append(malformed_header_log(line_num, 'CNS', raw))
+            new_lines.append(raw)
+            i += 1
             continue
 
         if is_block_header(raw):
@@ -1439,6 +1494,7 @@ def process_file(content: str, do_prune: bool, do_dedupe: bool, do_headers: bool
                 stripped = strip_comment(raw)
                 if '=' in stripped:
                     key, value = split_key_value(stripped)
+                    key = engine_key(key)
                     block_lines.append((key, raw, line_num))
                     if key is not None and key.lower() == 'type' and ctrl_type is None:
                         ctrl_type = value.strip().lower()
@@ -1488,6 +1544,8 @@ def cmd_section_kind(line: str) -> Optional[str]:
     .cmd file's own section types, else None. Any section name starting
     with "command" counts, not just the exact literal "[Command]".
     """
+    if is_malformed_header(line):
+        return None
     stripped = strip_comment(line).lower()
     if not stripped.startswith('[') or not stripped.endswith(']'):
         return None
@@ -1579,7 +1637,7 @@ def process_cmd_file(content: str, do_prune: bool, do_dedupe: bool,
         line_num = i + 1
         header_kind = cmd_section_kind(raw)
 
-        if in_block and is_any_header_shape(raw):
+        if in_block and (is_any_header_shape(raw) or is_malformed_header(raw)):
             flush_block()
             in_block = False
             block_lines = []
@@ -1600,7 +1658,7 @@ def process_cmd_file(content: str, do_prune: bool, do_dedupe: bool,
                 stripped = strip_comment(raw)
                 if '=' in stripped:
                     key, _ = split_key_value(stripped)
-                    block_lines.append((key, raw, line_num))
+                    block_lines.append((engine_key(key), raw, line_num))
                 else:
                     block_lines.append((None, raw, line_num))
             i += 1
@@ -1629,7 +1687,8 @@ def process_cmd_file(content: str, do_prune: bool, do_dedupe: bool,
 ACTION_HEADER_RE = re.compile(r'^\[\s*begin\s+action\s+([+-]?\d+)', re.IGNORECASE)
 
 def is_action_header(line: str) -> bool:
-    return ACTION_HEADER_RE.match(strip_comment(line)) is not None
+    return (ACTION_HEADER_RE.match(strip_comment(line)) is not None
+            and not is_malformed_header(line))
 
 def parse_action_number(line: str) -> Optional[int]:
     m = ACTION_HEADER_RE.match(strip_comment(line))
@@ -1844,6 +1903,8 @@ def process_air_file(content: str, do_dedupe_actions: bool, do_bake_fallthrough:
                         tag = 'AIR Garbage Line' if removal_mode == 'tag' else None
                         new_lines.append(maybe_comment_out(b_line, tag))
                 else:
+                    if do_garbage_lines and not baked and is_malformed_header(b_line):
+                        log.append(malformed_header_log(b_line_num, 'AIR', b_line))
                     new_lines.append(b_line)
             continue
 
@@ -1858,6 +1919,9 @@ def process_air_file(content: str, do_dedupe_actions: bool, do_bake_fallthrough:
             i += 1
             continue
 
+        if (do_garbage_lines and first_header_line is not None
+                and line_num < first_header_line and is_malformed_header(raw)):
+            log.append(malformed_header_log(line_num, 'AIR', raw))
         new_lines.append(raw)
         i += 1
 
