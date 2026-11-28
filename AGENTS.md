@@ -107,7 +107,7 @@ A controller `type` not in `SCTRL_PARAMS` is unrecognized: skip prune (same as `
 - Confirmed against the MUGEN source: `z` on PosSet/PosAdd/VelSet/VelAdd/VelMul/TargetVelSet/TargetVelAdd (Offset has no `z`); `dir` on EnvShake and `envshake.dir`/`fall.envshake.dir` on HitDef (read, unused); `alpha` on AfterImage (`afterimage.alpha` on Projectile via prefix inherit)
 - HitDef family also accepts `sprpriority` (engine fallback for `p1sprpriority`; no rename, the tool never rewrites keys)
 - `postype` value check is first letter only (`p f b l r n`), per the MUGEN source — exact spellings like `front` are not required
-- HitFallSet: the 1.1b1 source only reads `value` and `velocity = x, y`, and uses x for both fall velocities (the y value is ignored). `xvel`/`yvel` (docs) are never read there. Both spellings stay accepted since older builds may have taken them
+- HitFallSet: the 1.1b1 source only reads `value` and `velocity = x, y`, and uses x for both fall velocities (the y value is ignored). `xvel`/`yvel` are what the 1.0 and 1.1 docs list, but the engine never reads them. Both stay accepted
 - Tables stay MUGEN-only
 
 ## To verify (needs maintainer engine test)

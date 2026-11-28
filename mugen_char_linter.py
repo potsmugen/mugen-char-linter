@@ -216,8 +216,10 @@ SCTRL_PARAMS: Dict[str, Set[str]] = {
     },
     'hitfalldamage': set(),
     'hitfallset': {
-        'value', 'xvel', 'yvel',
-        'velocity',  # the only pair the MUGEN source reads; see AGENTS.md Regressions
+        'value',
+        # xvel/yvel are what the docs list; the engine reads velocity only
+        'xvel', 'yvel',
+        'velocity',  # the real syntax; see AGENTS.md Regressions
     },
     'hitfallvel': set(),
     'hitoverride': {
