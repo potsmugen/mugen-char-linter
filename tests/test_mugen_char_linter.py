@@ -554,6 +554,106 @@ class BlockBoundaryTests(unittest.TestCase):
         self.assertEqual(log, [])
         self.assertEqual(output, content)
 
+    def test_malformed_state_header_ends_block_and_stays(self):
+        # MUGEN ends the block at any line starting with '[', so nothing may merge upward
+        for header in ('[State 1, b', '[State 1, b] end', '[State 1, a;b]', '[State 1, "a;b"]',
+                       '[State 1, a = b'):
+            for mode in ('comment', 'tag', 'delete'):
+                content = ('[Statedef 1]\n[State 1, a]\ntype = ChangeAnim\n'
+                           'trigger1 = time = 0\nvalue = 1\n'
+                           f'{header}\ntype = ChangeState\ntrigger1 = time = 9\n'
+                           'value = 0\nctrl = 1\n')
+                output, log, stats = linter.process_file(
+                    content, True, True, True, True, mode, True)
+                self.assertEqual(output, content, (header, mode))
+                self.assertEqual(len(log), 1)
+                self.assertIn('[CNS Malformed Header]', log[0])
+
+    def test_valid_header_after_malformed_one_is_still_processed(self):
+        output, _, stats = linter.process_file(
+            '[Statedef 1]\n[State 1, a\ntype = Turn\n[State 9, b]\ntype = Turn\nbad = 1\n',
+            True, True, True, True)
+        self.assertIn('[State 1, a\n', output)
+        self.assertIn('[State 1, b]\ntype = Turn\n; bad = 1\n', output)
+        self.assertEqual(stats['pruned'], 1)
+
+    def test_malformed_command_header_does_not_merge(self):
+        content = '[Command]\nname = "a"\ncommand = x\n[Command\nname = "b"\ntime = 1\n'
+        step1, _, _ = linter.process_file(content, True, True, True, True)
+        output, log, _ = linter.process_cmd_file(step1, True, True)
+        self.assertEqual(output, content)
+        self.assertEqual(log, [])
+
+    def test_malformed_action_header_does_not_hide_the_real_one(self):
+        for before in ('', '[Begin Action 1]\n0,0,0,0,1\n'):
+            content = before + '[Begin Action 5\n1,0,0,0,5\n[Begin Action 5]\n2,0,0,0,5\n'
+            output, log, stats = linter.process_air_file(content, True, True, True, True)
+            self.assertIn('[Begin Action 5\n', output)
+            self.assertIn('\n[Begin Action 5]\n2,0,0,0,5\n', output)
+            self.assertEqual(stats['duplicate_actions_removed'], 0)
+            self.assertTrue(any('[AIR Malformed Header]' in entry for entry in log))
+
+
+class EngineKeyTests(unittest.TestCase):
+    def test_key_stops_at_first_blank(self):
+        self.assertEqual(linter.engine_key('trigger1 time'), 'trigger1')
+        self.assertEqual(linter.engine_key('trigger1\t!time'), 'trigger1')
+        self.assertEqual(linter.engine_key('var (1)'), 'var (1)')
+        self.assertIsNone(linter.engine_key(None))
+
+    def test_known_key_with_extra_text_is_kept(self):
+        # MUGEN reads the second trigger as 'trigger1 = 0'
+        content = ('[Statedef 1]\n[State 1]\ntype = ChangeState\ntrigger1 = ctrl\n'
+                   'trigger1 time = 0\nvalue = 0\n')
+        output, log, _ = linter.process_file(content, True, True, True, True)
+        self.assertEqual(output, content)
+        self.assertEqual(log, [])
+
+    def test_extra_text_still_prunes_and_dedupes_by_real_key(self):
+        output, _, stats = linter.process_file(
+            '[State 1]\ntype = CtrlSet\nvalue x = 1\nvalue = 2\nbad key = 3\n',
+            True, True, False, True)
+        self.assertIn('\nvalue x = 1\n; value = 2\n; bad key = 3\n', output)
+        self.assertEqual((stats['pruned'], stats['duplicates_removed']), (1, 1))
+
+    def test_cmd_known_key_with_extra_text_is_kept(self):
+        content = '[Command]\nname = "a"\ncommand = x\ntime x = 1\n'
+        output, _, _ = linter.process_cmd_file(content, True, True)
+        self.assertEqual(output, content)
+
+    def test_statetypeset_value_is_kept(self):
+        content = '[State 1]\ntype = StateTypeSet\ntrigger1 = 1\nvalue = A\n'
+        output, _, _ = linter.process_file(content, True, True, False, True)
+        self.assertEqual(output, content)
+
+
+class VarTargetTests(unittest.TestCase):
+    def check(self, ctrl, body, removed):
+        """Only the lines at the given positions of body may be commented out."""
+        content = f'[State 1]\ntype = {ctrl}\ntrigger1 = 1\n'
+        expected = content + ''.join(
+            f'; {ln}\n' if n in removed else f'{ln}\n' for n, ln in enumerate(body))
+        output, _, stats = linter.process_file(
+            content + '\n'.join(body) + '\n', True, True, False, True)
+        self.assertEqual(output, expected, (ctrl, body))
+        self.assertEqual(stats['duplicates_removed'], len(removed))
+
+    def test_with_value_v_wins_then_fv_in_any_order(self):
+        for ctrl in ('VarSet', 'VarAdd', 'ParentVarSet', 'ParentVarAdd'):
+            self.check(ctrl, ['var(1) = 5', 'v = 2', 'value = 3'], {0})
+            self.check(ctrl, ['fv = 1', 'v = 2', 'value = 3'], {0})
+            self.check(ctrl, ['fvar(1) = 5', 'value = 3', 'fv = 2', 'fv = 4'], {0, 3})
+
+    def test_without_value_first_var_line_wins(self):
+        for ctrl in ('VarSet', 'VarAdd', 'ParentVarSet', 'ParentVarAdd'):
+            self.check(ctrl, ['v = 2', 'var(1) = 5', 'fvar(3) = 1'], {0, 2})
+        self.check('VarSet', ['sysvar(1) = 5', 'var(1) = 5'], {1})
+        self.check('ParentVarSet', ['sysvar(1) = 5', 'var(1) = 5'], {0})
+
+    def test_left_alone_when_engine_uses_no_target(self):
+        self.check('VarSet', ['var(1) = 5', 'var(2) = 5', 'value = 3'], set())
+        self.check('VarSet', ['v = 1', 'fv = 2'], set())
+
 
 class CliTests(unittest.TestCase):
     def test_prompts_take_default_without_console(self):
